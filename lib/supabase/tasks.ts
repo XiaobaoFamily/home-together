@@ -1,3 +1,4 @@
+import { readPages, type ScheduleAction, type ScheduleState } from "../chores";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { getSupabaseClient } from "./client";
 
@@ -36,6 +37,7 @@ export type HouseholdEvent = {
 export type AppTask = {
   id: string;
   templateId?: string;
+  schedule?: ScheduleState;
   title: string;
   category: string;
   type: "recurring" | "one_off";
@@ -72,6 +74,8 @@ type JoinedInstance = {
   status: "pending" | "completed" | "skipped";
   assignee_profile_id: string | null;
   task_templates: {
+    active: boolean;
+    archived_at: string | null;
     title: string;
     category: string | null;
     type: "recurring" | "one_off";
@@ -134,8 +138,8 @@ export async function loadHouseholdSnapshot(): Promise<HouseholdSnapshot | null>
 
   const [
     { data: memberRows, error: memberError },
-    { data: instanceRows, error: taskError },
-    { data: eventRows, error: eventError },
+    instanceRows,
+    eventRows,
   ] =
     await Promise.all([
       supabase
@@ -143,23 +147,21 @@ export async function loadHouseholdSnapshot(): Promise<HouseholdSnapshot | null>
         .select("profile_id, profiles(display_name, avatar_url)")
         .eq("household_id", householdId)
         .order("joined_at", { ascending: true }),
-      supabase
+      readPages((start, end) => supabase
         .from("task_instances")
         .select(
-          "id, template_id, scheduled_date, status, assignee_profile_id, task_templates!inner(title, category, type, one_off_timing, assignee_mode, recurrence_rule, description), completion_records!completion_records_instance_id_fkey(id, note, completed_at, is_voided)",
+          "id, template_id, scheduled_date, status, assignee_profile_id, task_templates!inner(active, archived_at, title, category, type, one_off_timing, assignee_mode, recurrence_rule, description), completion_records!completion_records_instance_id_fkey(id, note, completed_at, is_voided)", { count: "exact" },
         )
         .eq("household_id", householdId)
-        .order("scheduled_date", { ascending: true }),
-      supabase
+        .order("scheduled_date").order("id").range(start, end)),
+      readPages((start, end) => supabase
         .from("household_events")
-        .select("id, type, title, description, occurred_at, amount, currency, created_by")
+        .select("id, type, title, description, occurred_at, amount, currency, created_by", { count: "exact" })
         .eq("household_id", householdId)
-        .order("occurred_at", { ascending: false }),
+        .order("occurred_at", { ascending: false }).order("id").range(start, end)),
     ]);
 
   if (memberError) throw memberError;
-  if (taskError) throw taskError;
-  if (eventError) throw eventError;
 
   const members: HouseholdMember[] = (memberRows ?? []).map((row) => {
     const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
@@ -216,6 +218,7 @@ export async function loadHouseholdSnapshot(): Promise<HouseholdSnapshot | null>
     return {
       id: row.id,
       templateId: row.template_id,
+      schedule: row.task_templates.archived_at ? "archived" : row.task_templates.active ? "active" : "paused",
       title: row.task_templates.title,
       category: row.task_templates.category ?? "home",
       type: row.task_templates.type,
@@ -353,11 +356,12 @@ export async function createTaskRecord(
 
 export async function updateTaskRecord(task: Pick<
   AppTask,
-  "id" | "title" | "type" | "oneOffTiming" | "assigneeMode" | "assigneeId" | "dueDate" | "recurrenceRule" | "completedAt"
+  "id" | "title" | "category" | "type" | "oneOffTiming" | "assigneeMode" | "assigneeId" | "dueDate" | "recurrenceRule" | "completedAt"
 >) {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase 尚未配置");
-  const { error } = await supabase.rpc("update_household_task", {
+  const { error } = await supabase.rpc("edit_household_task", {
+    p_category: task.category,
     p_instance_id: task.id,
     p_title: task.title,
     p_type: task.type,
@@ -367,6 +371,27 @@ export async function updateTaskRecord(task: Pick<
     p_scheduled_date: task.dueDate,
     p_recurrence_rule: task.type === "recurring" ? task.recurrenceRule : null,
     p_completed_at: task.completedAt ?? null,
+  });
+  if (error) throw error;
+}
+
+export async function changeSchedule(task: AppTask, action: ScheduleAction, date: string) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase 尚未配置");
+  const { error } = await supabase.rpc("manage_schedule", {
+    p_instance_id: task.id, p_action: action, p_expected_date: task.dueDate, p_date: date,
+  });
+  if (error) throw error;
+}
+
+export type DoneDraft = { instanceId: string; title: string; category: string; completedAt: string; note: string };
+
+export async function recordDone(householdId: string, draft: DoneDraft) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase 尚未配置");
+  const { error } = await supabase.rpc("record_done", {
+    p_household_id: householdId, p_instance_id: draft.instanceId || null, p_title: draft.title,
+    p_category: draft.category, p_completed_at: draft.completedAt, p_note: draft.note,
   });
   if (error) throw error;
 }
@@ -383,21 +408,22 @@ export async function deleteTaskRecord(instanceId: string) {
 export async function completeTaskRecord(instanceId: string, note?: string) {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase 尚未配置");
-  const { error } = await supabase.rpc("complete_task", {
+  const { data, error } = await supabase.rpc("complete_task", {
     p_instance_id: instanceId,
     p_note: note ?? null,
   });
   if (error) throw error;
+  return data as string | null;
 }
 
-export async function updateCompletionNote(instanceId: string, note: string) {
+export async function updateCompletionNote(completionId: string, note: string) {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase 尚未配置");
   const { error } = await supabase
     .from("completion_records")
     .update({ note })
-    .eq("instance_id", instanceId)
-    .eq("is_voided", false);
+    .eq("id", completionId)
+    .eq("is_voided", false).select("id").single();
   if (error) throw error;
 }
 

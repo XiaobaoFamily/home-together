@@ -34,6 +34,7 @@ import type { Session } from "@supabase/supabase-js";
 import {
   type FormEvent,
   useCallback,
+  useRef,
   useEffect,
   useState,
 } from "react";
@@ -45,6 +46,7 @@ import {
   type HouseholdMember,
   type HouseholdSnapshot,
   completeTaskRecord,
+  changeSchedule, recordDone, type DoneDraft,
   createHouseholdEventRecord,
   createHousehold,
   createTaskRecord,
@@ -58,6 +60,9 @@ import {
   updateTaskRecord,
 } from "@/lib/supabase/tasks";
 
+import { addDays, nextOccurrence, categories, type ScheduleAction, type ScheduleState } from "@/lib/chores";
+
+type Manage = (task: AppTask, action: ScheduleAction, date: string) => Promise<void>;
 type ViewKey = "week" | "timeline" | "tasks";
 type TaskEditorMode = "all" | "recurring" | "one_off";
 type HouseholdEventDraft = Pick<
@@ -65,21 +70,12 @@ type HouseholdEventDraft = Pick<
   "type" | "title" | "description" | "occurredAt" | "amount" | "currency"
 >;
 
-const WEEK_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+const chicagoDay = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit",
+});
 
 function dateInChicago() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Chicago",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
-
-function addDays(value: string, amount: number) {
-  const date = new Date(`${value}T12:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + amount);
-  return date.toISOString().slice(0, 10);
+  return chicagoDay.format(new Date());
 }
 
 function mondayWeek(value: string) {
@@ -341,12 +337,7 @@ function formatDateTime(value: string) {
 }
 
 function completionDateKey(value: string) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Chicago",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(value));
+  return chicagoDay.format(new Date(value));
 }
 
 function taskDisplayDate(task: AppTask) {
@@ -389,14 +380,15 @@ function taskWindowEnd(task: AppTask) {
 }
 
 function isOverdue(task: AppTask) {
-  return task.status === "pending" && taskWindowEnd(task) < DEMO_TODAY;
+  return task.status === "pending" && taskWindowEnd(task) < dateInChicago();
 }
 
 function taskStatus(task: AppTask) {
   if (task.status === "completed") return "completed";
   if (task.status === "skipped") return "skipped";
+  if (!activeTask(task)) return "pending";
   if (isOverdue(task)) return "overdue";
-  if (!isWeekOneOff(task) && task.dueDate === DEMO_TODAY) return "today";
+  if (!isWeekOneOff(task) && task.dueDate === dateInChicago()) return "today";
   return "pending";
 }
 
@@ -405,32 +397,34 @@ function taskTimingText(task: AppTask) {
     return formatShortDate(completionDateKey(task.completedAt)) + " 完成";
   }
   if (isWeekOneOff(task)) {
-    return task.dueDate === DEMO_WEEK[0] ? "本周内完成" : `${formatWeekRange(task.dueDate)} 内完成`;
+    return task.dueDate === mondayWeek(dateInChicago())[0] ? "本周内完成" : `${formatWeekRange(task.dueDate)} 内完成`;
   }
   if (isDeadlineOneOff(task)) {
     if (isOverdue(task)) {
       const days = Math.max(1, Math.round(
-        (new Date(`${DEMO_TODAY}T12:00:00Z`).getTime() - new Date(`${task.dueDate}T12:00:00Z`).getTime()) / 86400000,
+        (new Date(`${dateInChicago()}T12:00:00Z`).getTime() - new Date(`${task.dueDate}T12:00:00Z`).getTime()) / 86400000,
       ));
       return `已逾期 ${days} 天`;
     }
-    return task.dueDate === DEMO_TODAY ? "今天截止" : `${formatShortDate(task.dueDate)} 前完成`;
+    return task.dueDate === dateInChicago() ? "今天截止" : `${formatShortDate(task.dueDate)} 前完成`;
   }
   if (isOverdue(task)) {
     const days = Math.max(1, Math.round(
-      (new Date(`${DEMO_TODAY}T12:00:00Z`).getTime() - new Date(`${task.dueDate}T12:00:00Z`).getTime()) / 86400000,
+      (new Date(`${dateInChicago()}T12:00:00Z`).getTime() - new Date(`${task.dueDate}T12:00:00Z`).getTime()) / 86400000,
     ));
     return `已经晚了 ${days} 天`;
   }
-  return task.dueDate === DEMO_TODAY ? "今天" : formatShortDate(task.dueDate);
+  return task.dueDate === dateInChicago() ? "今天" : formatShortDate(task.dueDate);
 }
 
 function taskStatusText(task: AppTask) {
   if (task.status === "completed") return "已完成";
+  if (task.schedule === "paused") return "已暂停";
+  if (task.schedule === "archived") return "已归档";
   if (isOverdue(task)) return "等待补上";
   if (isWeekOneOff(task)) return "本周内完成";
-  if (isDeadlineOneOff(task) && task.dueDate === DEMO_TODAY) return "今天截止";
-  if (task.dueDate === DEMO_TODAY) return "今天";
+  if (isDeadlineOneOff(task) && task.dueDate === dateInChicago()) return "今天截止";
+  if (task.dueDate === dateInChicago()) return "今天";
   return "待办";
 }
 
@@ -605,16 +599,19 @@ function HouseholdLoader({ isDemo, session }: { isDemo: boolean; session: Sessio
   const [loading, setLoading] = useState(!isDemo);
   const [error, setError] = useState("");
 
+  const requestId = useRef(0);
   const refresh = useCallback(async () => {
+    const id = ++requestId.current;
     if (isDemo) return;
     try {
       const data = await loadHouseholdSnapshot();
+      if (id !== requestId.current) return;
       setSnapshot(data);
       setError("");
     } catch (caught) {
-      setError(formatAppError(caught, "数据加载失败"));
+      if (id === requestId.current) setError(formatAppError(caught, "数据加载失败"));
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, [isDemo]);
 
@@ -700,9 +697,26 @@ function AppShell({
   const [view, setView] = useState<ViewKey>("week");
   const [tasks, setTasks] = useState<AppTask[]>(isDemo ? DEMO_TASKS : snapshot?.tasks ?? []);
   const [events, setEvents] = useState<HouseholdEvent[]>(isDemo ? DEMO_EVENTS : snapshot?.events ?? []);
+  const [addDate, setAddDate] = useState<string>();
   const [taskEditorMode, setTaskEditorMode] = useState<TaskEditorMode | null>(null);
   const [showEventAdd, setShowEventAdd] = useState(false);
-  const [noteTarget, setNoteTarget] = useState<AppTask | null>(null);
+  const [noteTarget, setNoteTarget] = useState<(AppTask & { completionId: string }) | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [today, setToday] = useState(dateInChicago);
+  useEffect(() => {
+    const tick = () => setToday(dateInChicago());
+    const resume = () => {
+      if (!document.hidden) { tick(); void refresh(); }
+    };
+    const timer = window.setInterval(tick, 30000);
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", resume);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", resume);
+    };
+  }, [refresh]);
   const [detailTarget, setDetailTarget] = useState<AppTask | null>(null);
   const [editTarget, setEditTarget] = useState<AppTask | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AppTask | null>(null);
@@ -711,6 +725,7 @@ function AppShell({
 
   useOverlayScrollLock(Boolean(
     taskEditorMode
+    || recording
     || showEventAdd
     || noteTarget
     || detailTarget
@@ -737,41 +752,106 @@ function AppShell({
   const members = [...(isDemo ? DEMO_MEMBERS : snapshot?.members ?? [])].sort((left, right) =>
     Number(right.id === currentUserId) - Number(left.id === currentUserId),
   );
+  const currentWeek = mondayWeek(today);
   const householdName = isDemo ? "Nicole 的家" : snapshot?.householdName ?? "我们的家";
 
-  async function toggleTask(task: AppTask) {
-    const completing = task.status !== "completed";
-    const nextStatus: AppTask["status"] = completing ? "completed" : "pending";
-    setTasks((current) => current.map((item) => item.id === task.id ? { ...item, status: nextStatus, completedAt: completing ? new Date().toISOString() : undefined } : item));
-    setDetailTarget((current) => current?.id === task.id ? { ...current, status: nextStatus } : current);
-    if (completing) {
-      setNoteTarget({ ...task, status: "completed" });
-      setToast("完成啦，家里又轻松了一点 ✨");
-    } else {
-      setToast("已撤销完成，任务回到待办");
-    }
+  const [savingId, setSavingId] = useState("");
+  const [noteSaving, setNoteSaving] = useState(false);
 
-    if (!isDemo) {
-      try {
-        if (completing) await completeTaskRecord(task.id);
-        else await undoTaskCompletion(task.id);
+  async function manage(task: AppTask, action: ScheduleAction, date: string) {
+    try {
+      if (!isDemo) {
+        await changeSchedule(task, action, date);
         await refresh();
-      } catch (caught) {
-        setTasks((current) => current.map((item) => item.id === task.id ? task : item));
-        setToast(formatAppError(caught, "保存失败，已恢复原状态"));
+      } else {
+        const schedule = action === "archive" ? "archived" : action === "pause" ? "paused" : "active";
+        setTasks((current) => current.map((item) => item.id === task.id ?
+          { ...item, schedule, dueDate: date, nextDue: date } : item));
       }
+      setDetailTarget(null);
+      setToast({ skip: "已跳过，下次 " + date, pause: "已暂停", resume: "已恢复", archive: "已归档，历史已保留" }[action]);
+    } catch (caught) {
+      setToast(formatAppError(caught, "安排更新失败"));
+      await refresh();
+    }
+  }
+
+  async function saveDone(draft: DoneDraft) {
+    if (snapshot) {
+      await recordDone(snapshot.householdId, draft);
+      await refresh();
+    } else {
+      const date = completionDateKey(draft.completedAt);
+      const id = crypto.randomUUID();
+      const item = tasks.find((task) => task.id === draft.instanceId);
+      const done: AppTask = {
+        id, title: draft.title, category: draft.category, type: "one_off", oneOffTiming: "deadline",
+        assignee: "共同", assigneeMode: "shared", dueDate: date, ...item,
+        completedAt: draft.completedAt, note: draft.note, status: "completed",
+      };
+      const rest = tasks.filter((task) => task.id !== done.id);
+      if (item?.type === "recurring") {
+        const dueDate = nextOccurrence(date, item.recurrenceRule);
+        const templateId = item.templateId ?? item.id;
+        const completionHistory = [{ id, instanceId: item.id, completedAt: draft.completedAt, note: draft.note }, ...item.completionHistory ?? []];
+        Object.assign(done, { templateId, completionHistory, nextDue: dueDate, lastCompleted: draft.completedAt });
+        rest.push({ ...item, id, templateId, dueDate, nextDue: dueDate, lastCompleted: draft.completedAt, completionHistory });
+      }
+      setTasks([...rest, done]);
+    }
+    setToast("已补记完成");
+  }
+
+  async function toggleTask(task: AppTask) {
+    if (savingId) { setToast("上一项正在保存，请稍后再试"); return; }
+    if (task.status === "completed" && task.type === "recurring" && task.completionHistory?.[0]?.instanceId && task.completionHistory[0].instanceId !== task.id) {
+      setToast("只能撤销最近一次完成，较早的记录可以修改时间");
+      return;
+    }
+    setSavingId(task.id);
+    try {
+      if (task.status === "completed") {
+        if (isDemo) {
+          setTasks((current) => current.filter((item) => !task.templateId || item.templateId !== task.templateId || item.status !== "pending")
+            .map((item) => item.id === task.id ? { ...item, status: "pending", completedAt: undefined, note: undefined, completionHistory: item.completionHistory?.slice(1) } : item));
+        } else {
+          await undoTaskCompletion(task.id);
+        }
+        setToast("已撤销完成");
+      } else {
+        const id = isDemo ? task.id : await completeTaskRecord(task.id);
+        if (id) {
+          if (isDemo) await saveDone({ instanceId: task.id, title: task.title, category: task.category, completedAt: new Date().toISOString(), note: "" });
+          setNoteTarget({ ...task, status: "completed", completionId: id });
+          setToast("");
+        } else setToast("这项家务已完成");
+      }
+      await refresh();
+    } catch (caught) {
+      setToast(formatAppError(caught, "保存失败，请重试"));
+      await refresh();
+    } finally {
+      setSavingId("");
     }
   }
 
   async function saveNote(note: string) {
-    if (!noteTarget) return;
-    setTasks((current) => current.map((item) => item.id === noteTarget.id ? { ...item, note } : item));
-    if (!isDemo) {
-      try { await updateCompletionNote(noteTarget.id, note); }
-      catch { setToast("备注暂时没有保存，请稍后重试"); }
+    if (!noteTarget || noteSaving) return;
+    if (!note.trim()) { setNoteTarget(null); return; }
+    setNoteSaving(true);
+    try {
+      if (!isDemo) await updateCompletionNote(noteTarget.completionId, note);
+      setTasks((current) => current.map((item) => ({
+        ...item, note: item.id === noteTarget.id ? note : item.note,
+        completionHistory: item.completionHistory?.map((entry) => entry.instanceId === noteTarget.id ? { ...entry, note } : entry),
+      })));
+      setNoteTarget(null);
+      setToast("完成备注已保存");
+    } catch {
+      setToast("备注未保存，请重试");
+    } finally {
+      setNoteSaving(false);
     }
-    setNoteTarget(null);
-    setToast(note ? "完成备注已保存" : "已完成，没有添加备注");
   }
 
   async function addTask(task: AppTask) {
@@ -797,6 +877,7 @@ function AppShell({
         return {
           ...item,
           title: task.title,
+          category: task.category,
           type: task.type,
           oneOffTiming: task.oneOffTiming,
           assignee: task.assignee,
@@ -890,14 +971,14 @@ function AppShell({
         </div>
         <nav className="side-nav" aria-label="主要导航">
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
-            <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)} aria-current={view === id ? "page" : undefined}>
+            <button key={id} className={view === id ? "active" : ""} onClick={() => { setView(id); if (id !== "week") setAddDate(undefined); }} aria-current={view === id ? "page" : undefined}>
               <Icon aria-hidden="true" /><span>{label}</span>
             </button>
           ))}
         </nav>
         <div className="sidebar-home-card">
           <span className="mini-home"><Home /></span>
-          <div><strong>本周一起完成</strong><span>{tasks.filter((task) => task.status === "completed" && DEMO_WEEK.includes(taskDisplayDate(task))).length} 件事</span></div>
+          <div><strong>本周一起完成</strong><span>{tasks.filter((task) => task.status === "completed" && currentWeek.includes(taskDisplayDate(task))).length} 件事</span></div>
           <Heart className="soft-heart" />
         </div>
         <div className="sidebar-members"><Avatar name={members[0]?.displayName ?? "我"} /><Avatar name={members[1]?.displayName ?? "伴侣"} /><span>共享同一份清单</span></div>
@@ -908,14 +989,14 @@ function AppShell({
           <div className="brand-lockup compact"><BrandMark /><div><strong>HOME TOGETHER</strong><span>{householdName}</span></div></div>
         </header>
         {loadError && <div className="inline-alert">{loadError}</div>}
-        {view === "week" && <WeekView tasks={tasks} members={members} onToggle={toggleTask} onOpen={setDetailTarget} onAdd={() => setTaskEditorMode("all")} />}
+        {view === "week" && <WeekView tasks={tasks} today={today} onRecord={() => setRecording(true)} onToggle={toggleTask} onOpen={setDetailTarget} onAdd={() => setTaskEditorMode("all")} onWeekChange={setAddDate} />}
         {view === "timeline" && <TimelineView tasks={tasks} events={events} onToggle={toggleTask} onOpenTask={setDetailTarget} onAddOneOff={() => setTaskEditorMode("one_off")} onAddEvent={() => setShowEventAdd(true)} onDeleteEvent={setEventDeleteTarget} />}
         {view === "tasks" && <RecurringTasksView tasks={tasks} onToggle={toggleTask} onOpen={setDetailTarget} onAdd={() => setTaskEditorMode("recurring")} />}
       </main>
 
       <nav className="bottom-nav" aria-label="移动端导航">
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
-          <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}><Icon /><span>{label}</span></button>
+          <button key={id} className={view === id ? "active" : ""} onClick={() => { setView(id); if (id !== "week") setAddDate(undefined); }}><Icon /><span>{label}</span></button>
         ))}
       </nav>
 
@@ -925,15 +1006,17 @@ function AppShell({
       }} aria-label={view === "timeline" ? "记录家庭事件" : "添加事项"}><Plus /></button>
       {taskEditorMode && <TaskEditorModal
         members={members}
+        defaultDate={addDate}
         defaultType={taskEditorMode === "all" ? undefined : taskEditorMode}
         lockType={taskEditorMode !== "all"}
         onClose={() => setTaskEditorMode(null)}
         onSave={addTask}
       />}
+      {recording && <RecordModal tasks={tasks} onClose={() => setRecording(false)} onSave={saveDone} />}
       {showEventAdd && <EventEditorModal onClose={() => setShowEventAdd(false)} onSave={addEvent} />}
-      {noteTarget && <CompletionSheet task={noteTarget} onClose={() => setNoteTarget(null)} onSave={saveNote} />}
-      {detailTarget && <TaskDetail task={tasks.find((task) => task.id === detailTarget.id) ?? detailTarget} onClose={() => setDetailTarget(null)} onToggle={(task) => { setDetailTarget(null); void toggleTask(task); }} onEdit={(task) => { setDetailTarget(null); setEditTarget(tasks.find((item) => item.id === task.id) ?? task); }} onDelete={(task) => { setDetailTarget(null); setDeleteTarget(task); }} />}
-      {editTarget && <TaskEditorModal initialTask={editTarget} members={members} onClose={() => setEditTarget(null)} onSave={editTask} />}
+      {noteTarget && <CompletionSheet saving={noteSaving} task={noteTarget} onClose={() => setNoteTarget(null)} onSave={saveNote} />}
+      {detailTarget && <TaskDetail onManage={manage} task={tasks.find((task) => task.id === detailTarget.id) ?? detailTarget} onClose={() => setDetailTarget(null)} onToggle={(task) => { setDetailTarget(null); void toggleTask(task); }} onEdit={(task) => { setDetailTarget(null); setEditTarget(tasks.find((item) => item.id === task.id) ?? task); }} onDelete={(task) => { setDetailTarget(null); setDeleteTarget(task); }} />}
+      {editTarget && <TaskEditorModal initialTask={editTarget} lockType={!activeTask(editTarget)} members={members} onClose={() => setEditTarget(null)} onSave={editTask} />}
       {deleteTarget && <DeleteTaskDialog task={deleteTarget} onClose={() => setDeleteTarget(null)} onConfirm={deleteTask} />}
       {eventDeleteTarget && <DeleteEventDialog event={eventDeleteTarget} onClose={() => setEventDeleteTarget(null)} onConfirm={deleteEvent} />}
       {toast && <div className="toast" role="status"><Check />{toast}</div>}
@@ -941,98 +1024,106 @@ function AppShell({
   );
 }
 
-function WeekView({ tasks, members, onToggle, onOpen, onAdd }: { tasks: AppTask[]; members: HouseholdMember[]; onToggle: (task: AppTask) => void; onOpen: (task: AppTask) => void; onAdd: () => void }) {
-  const [weekStartDate, setWeekStartDate] = useState(DEMO_WEEK[0]);
-  const visibleWeek = mondayWeek(weekStartDate);
-  const visibleWeekEnd = visibleWeek[6];
-  const isCurrentWeek = weekStartDate === DEMO_WEEK[0];
-  const weekTasks = tasks.filter((task) => {
-    const displayDate = taskDisplayDate(task);
-    if (task.status === "completed") return visibleWeek.includes(displayDate);
-    return task.status === "pending" && taskWindowEnd(task) <= visibleWeekEnd;
-  });
-  const completed = weekTasks.filter((task) => task.status === "completed").length;
-  const deadlineAlerts = tasks.filter((task) =>
-    isDeadlineOneOff(task) && task.status === "pending" && (
-      isCurrentWeek ? task.dueDate <= DEMO_TODAY : task.dueDate <= visibleWeekEnd
-    ),
-  ).sort((left, right) => left.dueDate.localeCompare(right.dueDate));
-  const weekCompletionTasks = weekTasks.filter((task) =>
-    task.status === "pending",
-  ).sort((left, right) =>
-    taskWindowEnd(left).localeCompare(taskWindowEnd(right)) || left.title.localeCompare(right.title, "zh-CN"),
-  );
-  const alertIds = new Set(deadlineAlerts.map((task) => task.id));
-  const weekCompletionIds = new Set(weekCompletionTasks.map((task) => task.id));
-  const progress = weekTasks.length ? Math.round((completed / weekTasks.length) * 100) : 0;
+function CategoryOptions() {
+  return <>{Object.entries(categories).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</>;
+}
 
-  return (
-    <div className="page-shell week-page">
-      <section className="page-heading week-heading">
-        <div>
-          <p className="eyebrow">{formatShortDate(visibleWeek[0])} — {formatShortDate(visibleWeek[6])}</p>
-          <h1>{isCurrentWeek ? "这周，我们一起把家照顾好" : "这一周，家里有哪些安排"}</h1>
-          <p className="heading-copy">{isCurrentWeek
-            ? deadlineAlerts.length ? `今天有 ${deadlineAlerts.length} 件截止事项需要留意。` : "今天没有必须完成的截止事项，按这周的节奏来就好。"
-            : `这一周共有 ${weekTasks.filter((task) => task.status === "pending").length} 件待完成事项。`}</p>
-        </div>
-        <div className="heading-actions"><button className="icon-button" aria-label="上一周" onClick={() => setWeekStartDate((current) => addDays(current, -7))}><ChevronLeft /></button><button className="subtle-button" onClick={() => setWeekStartDate(DEMO_WEEK[0])} disabled={isCurrentWeek}>回到本周</button><button className="icon-button" aria-label="下一周" onClick={() => setWeekStartDate((current) => addDays(current, 7))}><ChevronRight /></button></div>
-      </section>
+function activeTask(task: AppTask) {
+  return !task.schedule || task.schedule === "active";
+}
 
-      <section className="progress-card">
-        <div className="progress-copy"><span className="progress-icon"><Sparkles /></span><div><strong>已经一起完成 {completed} 件事</strong><span>做得很好，剩下的不用着急</span></div></div>
-        <div className="progress-visual"><span>{progress}%</span><div className="progress-track"><i style={{ width: `${progress}%` }} /></div><span>{completed}/{weekTasks.length}</span></div>
-        <div className="member-stack">{members.slice(0, 2).map((member) => <Avatar key={member.id} name={member.displayName} />)}</div>
-      </section>
+type TaskListProps = { tasks: AppTask[]; onToggle: (task: AppTask) => void; onOpen: (task: AppTask) => void };
 
-      <section className="today-section deadline-section">
-        <div className="section-heading"><div><span className="section-dot coral" /><div><h2>{isCurrentWeek ? "今日截止提醒" : "截至本周日的截止事项"}</h2><p>{isCurrentWeek ? "今天必须完成和已经逾期的一次性家务" : "截止日期不晚于这周日且仍未完成的一次性家务"}</p></div></div><span className="count-pill">{deadlineAlerts.length}</span></div>
-        <div className="task-list prominent-list">
-          {deadlineAlerts.length ? deadlineAlerts.map((task) => <TaskRow key={task.id} task={task} onToggle={onToggle} onOpen={onOpen} />) : <EmptyState message={isCurrentWeek ? "今天没有必须完成的截止事项。" : "截至这周日没有待完成的截止事项。"} />}
-        </div>
-      </section>
-
-      <section className="week-goals">
-        <div className="section-heading"><div><span className="section-dot lavender" /><div><h2>本周内完成</h2><p>之前没完成，以及本周应完成的周期家务和一次性家务</p></div></div><span className="count-pill">{weekCompletionTasks.length}</span></div>
-        <div className="task-list">
-          {weekCompletionTasks.length ? weekCompletionTasks.map((task) => <TaskRow key={task.id} task={task} onToggle={onToggle} onOpen={onOpen} />) : <EmptyState message="截至这周日没有待完成的家务。" />}
-        </div>
-      </section>
-
-      <section className="week-schedule">
-        <div className="section-heading"><div><span className="section-dot mauve" /><div><h2>本周日期安排</h2><p>有明确日期的周期家务和截止事项</p></div></div><button className="text-button" onClick={onAdd}><Plus />快速添加</button></div>
-        <div className="day-groups">
-          {visibleWeek.map((date, index) => {
-            const dayTasks = weekTasks.filter((task) =>
-              taskDisplayDate(task) === date && !alertIds.has(task.id) && !weekCompletionIds.has(task.id),
-            );
-            if (!dayTasks.length && date !== DEMO_TODAY) return null;
-            return (
-              <div className={`day-group ${date === DEMO_TODAY ? "current" : ""}`} key={date}>
-                <div className="day-label"><span>{WEEK_LABELS[index]}</span><strong>{new Date(`${date}T12:00:00`).getDate()}</strong>{date === DEMO_TODAY && <em>今天</em>}</div>
-                <div className="task-list">{dayTasks.map((task) => <TaskRow key={task.id} task={task} onToggle={onToggle} onOpen={onOpen} compact />)}</div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
+function FilteredTasks({ tasks, onToggle, onOpen, history = false }: TaskListProps & { history?: boolean }) {
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const [limit, setLimit] = useState(30);
+  const term = query.trim().toLocaleLowerCase();
+  const matches = tasks.filter((task) => (!category || category === task.category) &&
+    [task.title, task.description, task.note, categories[task.category],
+      ...(!history ? task.completionHistory?.map((record) => record.note) ?? [] : [])]
+      .some((text) => text?.toLocaleLowerCase().includes(term)));
+  return <>
+    <div className="filters">
+      <label className="search-box"><Search /><input type="search" aria-label="搜索家务和备注" placeholder="搜家务或备注" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(30); }} /></label>
+      <select aria-label="筛选分类" value={category} onChange={(event) => { setCategory(event.target.value); setLimit(30); }}>
+        <option value="">全部分类</option><CategoryOptions />
+      </select>
     </div>
-  );
+    <section className="catalog-list">
+      {matches.slice(0, limit).map((task) => <TaskRow key={task.id} task={task} onToggle={onToggle} onOpen={onOpen} />)}
+      {!matches.length && <EmptyState message="没有符合条件的家务" />}
+      {matches.length > limit && <button className="secondary-button" onClick={() => setLimit(limit + 30)}>显示更多</button>}
+    </section>
+  </>;
+}
+
+function WeekView({ tasks, onToggle, onOpen, onAdd, onRecord, today, onWeekChange }: TaskListProps & {
+  onAdd: () => void; onRecord: () => void; today: string; onWeekChange: (date?: string) => void;
+}) {
+  const [weekOffset, setWeekOffset] = useState(0);
+  const [searching, setSearching] = useState(false);
+  function switchWeek(offset: number) {
+    setWeekOffset(offset);
+    setSearching(false);
+    onWeekChange(offset ? addDays(today, offset * 7) : undefined);
+  }
+  const visibleWeek = mondayWeek(addDays(today, weekOffset * 7));
+  const visibleWeekEnd = visibleWeek[6];
+  const pending = tasks.filter((task) => activeTask(task) && task.status === "pending" && taskWindowEnd(task) <= visibleWeekEnd)
+    .sort((left, right) => taskWindowEnd(left).localeCompare(taskWindowEnd(right)) || left.title.localeCompare(right.title, "zh-CN"));
+  const completed = tasks.filter((task) => task.status === "completed" && visibleWeek.includes(taskDisplayDate(task)))
+    .sort((a,b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""));
+  const groups = weekOffset === 0 ? [
+    { title: "已逾期", items: pending.filter(isOverdue) },
+    { title: "今天", items: pending.filter((task) => taskStatus(task) === "today") },
+    { title: "本周其余", items: pending.filter((task) => taskStatus(task) === "pending") },
+  ] : [{ title: "截至这周日待办", items: pending }];
+  const rows = (items: AppTask[]) => <div className="task-list">{items.map((task) =>
+    <TaskRow key={task.id} task={task} onToggle={onToggle} onOpen={onOpen} />)}</div>;
+
+  return <div className="page-shell week-page">
+    <header className="week-bar">
+      <button className="icon-button" aria-label="上一周" onClick={() => switchWeek(weekOffset - 1)}><ChevronLeft /></button>
+      <button className="date-range" disabled={!weekOffset} onClick={() => switchWeek(0)}>
+        {formatWeekRange(visibleWeek[0])}{weekOffset !== 0 && <small>回到本周</small>}
+      </button>
+      <button className="icon-button" aria-label="下一周" onClick={() => switchWeek(weekOffset + 1)}><ChevronRight /></button>
+      <button className="icon-button" aria-label="搜索全部家务" aria-expanded={searching} onClick={() => setSearching(!searching)}>{searching ? <X /> : <Search />}</button>
+    </header>
+    {searching ? <>
+      <h1 className="group-title">全部家务与历史</h1>
+      <FilteredTasks history tasks={tasks.filter((task) => task.status !== "skipped").sort((a,b) => taskDisplayDate(b).localeCompare(taskDisplayDate(a)))} onToggle={onToggle} onOpen={onOpen} />
+    </> : <>
+      <div className="week-summary">
+        <div><h1>{pending.length} 件待办</h1><span>已完成 {completed.length} 件</span></div>
+        <button className="secondary-button" onClick={onRecord}><Check />补记完成</button>
+        <button className="primary-button desktop-add" onClick={onAdd}><Plus />添加事项</button>
+      </div>
+      {groups.map(({ title, items }) => items.length > 0 && <section key={title}>
+        <h2 className="group-title">{title}<span>{items.length}</span></h2>{rows(items)}
+      </section>)}
+      {!pending.length && <EmptyState message="这周暂无待办" />}
+      {completed.length > 0 && <details className="done-list" key={visibleWeek[0]}>
+        <summary>已完成 · {completed.length}</summary>{rows(completed)}
+      </details>}
+    </>}
+  </div>;
 }
 
 function TaskRow({ task, onToggle, onOpen, compact = false }: { task: AppTask; onToggle: (task: AppTask) => void; onOpen: (task: AppTask) => void; compact?: boolean }) {
   const Icon = CATEGORY_ICONS[task.category] ?? Sparkles;
   const state = taskStatus(task);
-  const timing = taskTimingText(task);
+  const timing = activeTask(task) ? taskTimingText(task) : taskStatusText(task);
   return (
     <div
       className={`task-row ${state} ${compact ? "compact" : ""}`}
       role="button"
       tabIndex={0}
       onClick={() => onOpen(task)}
-      onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onOpen(task); }}
+      onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) onOpen(task); }}
     >
-      <button className="task-check" onClick={(event) => { event.stopPropagation(); onToggle(task); }} aria-label={task.status === "completed" ? `撤销完成：${task.title}` : `完成：${task.title}`}><Check /></button>
+      {activeTask(task) ? <button className="task-check" onClick={(event) => { event.stopPropagation(); onToggle(task); }} aria-label={task.status === "completed" ? `撤销完成：${task.title}` : `完成：${task.title}`}><Check /></button> : <Icon />}
       <span className="task-icon"><Icon aria-hidden="true" /></span>
       <div className="task-main"><div className="task-title-line"><h3>{task.title}</h3>{task.type === "recurring" && <span className="type-pill"><Repeat2 />周期</span>}{isWeekOneOff(task) && <span className="type-pill week"><CalendarDays />按周</span>}{isDeadlineOneOff(task) && <span className="type-pill deadline"><Bell />截止</span>}</div><div className="task-meta"><span className={state === "overdue" ? "overdue-copy" : ""}><Clock3 />{timing}</span><span className="assignee-chip"><Avatar name={task.assignee} small />{task.assignee}</span>{task.recurrence && <span>{task.recurrence}</span>}</div>{task.note && !compact && <p className="task-note">“{task.note}”</p>}</div>
       <button className="more-button" aria-label={`查看 ${task.title} 详情`}><MoreHorizontal /></button>
@@ -1190,8 +1281,7 @@ function TimelineView({
 }
 
 function RecurringTasksView({ tasks, onToggle, onOpen, onAdd }: { tasks: AppTask[]; onToggle: (task: AppTask) => void; onOpen: (task: AppTask) => void; onAdd: () => void }) {
-  const [query, setQuery] = useState("");
-  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const [filter, setFilter] = useState<ScheduleState>("active");
   const recurringByTemplate = new Map<string, AppTask>();
 
   for (const task of tasks.filter((item) => item.type === "recurring")) {
@@ -1206,41 +1296,116 @@ function RecurringTasksView({ tasks, onToggle, onOpen, onAdd }: { tasks: AppTask
   }
 
   const recurringTasks = [...recurringByTemplate.values()]
-    .filter((task) => task.title.toLocaleLowerCase().includes(normalizedQuery))
+    .filter((task) => (task.schedule ?? "active") === filter)
     .sort((left, right) => left.dueDate.localeCompare(right.dueDate) || left.title.localeCompare(right.title, "zh-CN"));
 
   return (
     <div className="page-shell recurring-tasks-page">
-      <section className="page-heading"><div><p className="eyebrow">家的节奏</p><h1>周期家务</h1><p className="heading-copy">这里只保留会重复发生的家务，按下一次应做日期排列。</p></div><button className="primary-button" onClick={onAdd}><Plus />添加周期家务</button></section>
-      <div className="task-tools"><div className="recurring-count"><Repeat2 /><span><strong>{recurringByTemplate.size}</strong> 项周期安排</span></div><label className="search-box"><Search /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索周期家务" /><span className="sr-only">搜索周期家务</span></label></div>
-      <div className="list-summary"><div><Repeat2 /><p><strong>按照下一次应做日期排列</strong><span>已经晚了的事项会排在最前面；完成历史请点进事项查看。</span></p></div><span>{recurringTasks.length} 项</span></div>
-      <section className="catalog-list">{recurringTasks.length ? recurringTasks.map((task) => <TaskRow key={task.templateId ?? task.id} task={task} onToggle={onToggle} onOpen={onOpen} />) : <EmptyState message="没有找到符合条件的周期家务。" />}</section>
+      <div className="catalog-head"><h1>周期家务</h1><button className="primary-button desktop-add" onClick={onAdd}><Plus />添加周期家务</button></div>
+      <div className="schedule-tabs">{(["active", "paused", "archived"] as const).map((key) =>
+        <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{{ active: "进行中", paused: "已暂停", archived: "已归档" }[key]}</button>)}</div>
+      <FilteredTasks tasks={recurringTasks} onToggle={onToggle} onOpen={onOpen} />
     </div>
   );
+}
+
+function RecordModal({ tasks, onClose, onSave }: {
+  tasks: AppTask[]; onClose: () => void; onSave: (draft: DoneDraft) => Promise<void>;
+}) {
+  const [instanceId, setInstanceId] = useState("");
+  const [title, setTitle] = useState("");
+  const [category, setCategory] = useState("home");
+  const [moment, setMoment] = useState(() => toDateTimeLocal(new Date().toISOString()));
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const choices = tasks.filter((task) => activeTask(task) && task.status === "pending");
+  const selected = choices.find((task) => task.id === instanceId);
+  const completedAt = moment && Number.isFinite(Date.parse(moment)) ? new Date(moment).toISOString() : "";
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!completedAt || saving || (instanceId && !selected)) return;
+    setSaving(true);
+    try {
+      await onSave({ instanceId, title: selected?.title ?? title.trim(), category: selected?.category ?? category, completedAt, note });
+      onClose();
+    } catch (caught) {
+      setError(formatAppError(caught, "补记失败，请重试"));
+      setSaving(false);
+    }
+  }
+  return <div className="modal-backdrop">
+    <section className="modal-card add-modal" role="dialog" aria-modal="true" aria-label="补记完成">
+      <div className="modal-heading"><h2>补记完成</h2><button className="icon-button" disabled={saving} aria-label="关闭" onClick={onClose}><X /></button></div>
+      <form onSubmit={submit}>
+        <label className="field"><span>选择家务</span><select value={instanceId} onChange={(e) => setInstanceId(e.target.value)}>
+          <option value="">新的一次性记录</option>
+          {instanceId && !selected && <option value={instanceId} disabled>该安排已更新，请重新选择</option>}
+          {["recurring", "one_off"].map((type) => <optgroup key={type} label={type === "recurring" ? "已有周期家务" : "已有一次性待办"}>
+            {choices.filter((item) => item.type === type).map((item) =>
+              <option key={item.id} value={item.id}>{item.title} · {item.recurrence ?? "一次性"} · {formatShortDate(item.dueDate)} · {item.assignee}</option>)}
+          </optgroup>)}
+        </select></label>
+        {!instanceId && <>
+          <label className="field"><span>家务名称</span><input required maxLength={80} value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+          <label className="field"><span>分类</span><select value={category} onChange={(e) => setCategory(e.target.value)}><CategoryOptions /></select></label>
+        </>}
+        <label className="field"><span>实际完成时间</span><span className="native-date-control"><input type="datetime-local" required value={moment} max={toDateTimeLocal(new Date().toISOString())} onChange={(e) => setMoment(e.target.value)} /></span></label>
+        {selected?.type === "recurring" && completedAt && <p className="week-preview">下次应做 · {nextOccurrence(completionDateKey(completedAt), selected.recurrenceRule)}</p>}
+        <label className="field"><span>备注（可选）</span><textarea maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} /></label>
+        {error && <p role="alert">{error}</p>}
+        <button className="primary-button" disabled={saving || (instanceId ? !selected : !title.trim())}>保存记录</button>
+      </form>
+    </section>
+  </div>;
+}
+
+function ScheduleControls({ task, onManage }: { task: AppTask; onManage: Manage }) {
+  const [action, setAction] = useState<ScheduleAction | null>(null);
+  const [date, setDate] = useState(() => task.dueDate > dateInChicago() ? task.dueDate : dateInChicago());
+  const [busy, setBusy] = useState(false);
+  const next = nextOccurrence(task.dueDate, task.recurrenceRule);
+  const labels = { skip: "跳过本次", pause: "暂停", archive: "归档", resume: "恢复" };
+  const actions: ScheduleAction[] = activeTask(task) ? ["skip", "pause", "archive"] : task.schedule === "paused" ? ["resume", "archive"] : ["resume"];
+  return <div className="schedule-controls">
+    {!action ? actions.map((key) => <button key={key} className="secondary-button" onClick={() => setAction(key)}>{labels[key]}</button>) : <>
+      {action === "resume" ? <label className="field"><span>下次应做</span><span className="native-date-control"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></span></label>
+        : <p>{action === "skip" ? "下次应做 " + next + "，本次不计入完成。" : labels[action] + "后从待办移除，保留历史，可在周期家务中手动恢复。"}</p>}
+      <button className="secondary-button" disabled={busy} onClick={() => setAction(null)}>取消</button>
+      <button className="primary-button" disabled={busy || (action === "resume" && !date)} onClick={async () => {
+        setBusy(true);
+        await onManage(task, action, action === "skip" ? next : action === "resume" ? date : task.dueDate);
+        setBusy(false);
+      }}>确认{labels[action]}</button>
+    </>}
+  </div>;
 }
 
 function TaskEditorModal({
   initialTask,
   members,
   defaultType,
+  defaultDate,
   lockType = false,
   onClose,
   onSave,
 }: {
   initialTask?: AppTask;
   members: HouseholdMember[];
+  defaultDate?: string;
   defaultType?: AppTask["type"];
   lockType?: boolean;
   onClose: () => void;
   onSave: (task: AppTask) => void;
 }) {
+  const [category, setCategory] = useState(initialTask?.category ?? "home");
   const initialKind = initialTask?.recurrenceRule?.kind;
   const [title, setTitle] = useState(initialTask?.title ?? "");
   const [type, setType] = useState<AppTask["type"]>(initialTask?.type ?? defaultType ?? "one_off");
   const [oneOffTiming, setOneOffTiming] = useState<"week" | "deadline">(
     initialTask?.oneOffTiming === "deadline" ? "deadline" : "week",
   );
-  const [date, setDate] = useState(initialTask?.dueDate ?? DEMO_TODAY);
+  const [date, setDate] = useState(initialTask?.dueDate ?? defaultDate ?? dateInChicago());
   const [completedAt, setCompletedAt] = useState(
     initialTask?.completedAt ? toDateTimeLocal(initialTask.completedAt) : "",
   );
@@ -1272,6 +1437,7 @@ function TaskEditorModal({
     const normalizedDate = type === "one_off" && oneOffTiming === "week" ? mondayWeek(date)[0] : date;
     onSave({
       ...baseTask,
+      category,
       title: title.trim(),
       type,
       oneOffTiming: type === "one_off" ? oneOffTiming : null,
@@ -1295,9 +1461,10 @@ function TaskEditorModal({
         <div className="modal-heading"><div><span className="modal-icon">{editing ? <Pencil /> : <Plus />}</span><div><p>{editing ? "编辑家务" : "快速添加"}</p><h2 id="add-title">{editing ? "调整这件家务" : defaultType === "recurring" ? "添加周期家务" : defaultType === "one_off" ? "添加一次性家务" : "家里有什么要做？"}</h2></div></div><button className="icon-button" onClick={onClose} aria-label="关闭"><X /></button></div>
         <form onSubmit={submit}>
           <label className="field"><span>事项名称</span><input required maxLength={80} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：联系物业" /></label>
+          <label className="field"><span>分类</span><select value={category} onChange={(e) => setCategory(e.target.value)}><CategoryOptions /></select></label>
           {!lockType && <div className="field"><span>类型</span><div className="type-picker"><button type="button" className={type === "one_off" ? "active" : ""} onClick={() => setType("one_off")}><ClipboardCheck />一次性家事<small>完成后不再重复</small></button><button type="button" className={type === "recurring" ? "active" : ""} onClick={() => setType("recurring")}><Repeat2 />周期家务<small>按节奏自动出现</small></button></div></div>}
           {type === "one_off" && <div className="field"><span>完成方式</span><div className="type-picker timing-picker"><button type="button" className={oneOffTiming === "week" ? "active" : ""} onClick={() => setOneOffTiming("week")}><CalendarDays />按周完成<small>在选定的一周内完成即可</small></button><button type="button" className={oneOffTiming === "deadline" ? "active" : ""} onClick={() => setOneOffTiming("deadline")}><Bell />截止日期<small>必须在指定日期前完成</small></button></div></div>}
-          <div className="form-grid"><label className="field"><span>{type === "recurring" ? "首次计划日期" : oneOffTiming === "week" ? "选择所在周" : "截止日期"}</span><span className="native-date-control"><input type="date" required value={date} onChange={(event) => setDate(event.target.value)} /></span>{type === "one_off" && oneOffTiming === "week" && <small className="week-preview">将作为 {formatWeekRange(mondayWeek(date)[0])} 的本周事项</small>}</label><label className="field"><span>负责人</span><select value={assignee} onChange={(event) => setAssignee(event.target.value)}><option value="shared">共同</option>{members.map((member) => <option key={member.id} value={member.id}>{member.displayName}</option>)}<option value="unassigned">未分配</option></select></label></div>
+          <div className="form-grid"><label className="field"><span>{type === "recurring" ? "首次计划日期" : oneOffTiming === "week" ? "选择所在周" : "截止日期"}</span><span className="native-date-control"><input type="date" required value={date} onChange={(event) => setDate(event.target.value)} /></span>{type === "one_off" && oneOffTiming === "week" && date && <small className="week-preview">将作为 {formatWeekRange(mondayWeek(date)[0])} 的本周事项</small>}</label><label className="field"><span>负责人</span><select value={assignee} onChange={(event) => setAssignee(event.target.value)}><option value="shared">共同</option>{members.map((member) => <option key={member.id} value={member.id}>{member.displayName}</option>)}<option value="unassigned">未分配</option></select></label></div>
           {initialTask?.status === "completed" && <label className="field"><span>实际完成时间</span><span className="native-date-control"><input type="datetime-local" required max={toDateTimeLocal(new Date().toISOString())} value={completedAt} onChange={(event) => setCompletedAt(event.target.value)} /></span><small className="week-preview">修改后，周期家务的下一次计划日期会同步重新计算。</small></label>}
           {type === "recurring" && <label className="field recurrence-field"><span>重复节奏</span><div><span>每</span><input type="number" min={1} max={365} value={interval} onChange={(event) => setInterval(Number(event.target.value))} /><select aria-label="重复周期单位" value={recurrenceKind} onChange={(event) => setRecurrenceKind(event.target.value as RecurrenceKind)}><option value="interval_days">天</option><option value="weekly">周</option><option value="monthly">月</option></select></div><small>默认从实际完成日重新计算下一次。</small></label>}
           <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>取消</button><button className="primary-button">{editing ? <Pencil /> : <Plus />}{editing ? "保存修改" : "加入清单"}</button></div>
@@ -1372,23 +1539,23 @@ function EventEditorModal({ onClose, onSave }: { onClose: () => void; onSave: (e
   );
 }
 
-function CompletionSheet({ task, onClose, onSave }: { task: AppTask; onClose: () => void; onSave: (note: string) => void }) {
+function CompletionSheet({ task, onClose, onSave, saving }: { saving: boolean; task: AppTask; onClose: () => void; onSave: (note: string) => void }) {
   const [note, setNote] = useState(task.note ?? "");
   return (
     <div className="modal-backdrop celebration-backdrop">
       <section className="completion-sheet" role="dialog" aria-modal="true" aria-labelledby="complete-title">
         <div className="celebration-burst" aria-hidden="true"><Sparkles /><Heart /><Sparkles /></div>
-        <button className="icon-button close-sheet" onClick={onClose} aria-label="关闭"><X /></button>
+        <button disabled={saving} className="icon-button close-sheet" onClick={onClose} aria-label="关闭"><X /></button>
         <span className="complete-check"><Check /></span>
         <p>完成啦</p><h2 id="complete-title">{task.title}</h2><span className="completion-meta">由你完成 · 刚刚</span>
         <label className="field note-field"><span>留一句完成备注 <em>可选</em></span><textarea value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} placeholder="例如：滤芯快用完了，下次记得补充" /></label>
-        <div className="modal-actions"><button className="secondary-button" onClick={() => onSave("")}>跳过备注</button><button className="primary-button" onClick={() => onSave(note)}>保存备注</button></div>
+        <div className="modal-actions"><button className="secondary-button" disabled={saving} onClick={onClose}>跳过备注</button><button className="primary-button" disabled={saving} onClick={() => onSave(note)}>保存备注</button></div>
       </section>
     </div>
   );
 }
 
-function TaskDetail({ task, onClose, onToggle, onEdit, onDelete }: { task: AppTask; onClose: () => void; onToggle: (task: AppTask) => void; onEdit: (task: AppTask) => void; onDelete: (task: AppTask) => void }) {
+function TaskDetail({ task, onClose, onToggle, onEdit, onDelete, onManage }: { onManage: Manage; task: AppTask; onClose: () => void; onToggle: (task: AppTask) => void; onEdit: (task: AppTask) => void; onDelete: (task: AppTask) => void }) {
   const Icon = CATEGORY_ICONS[task.category] ?? Sparkles;
   const [historyPage, setHistoryPage] = useState(0);
   const history = task.completionHistory?.length
@@ -1404,7 +1571,7 @@ function TaskDetail({ task, onClose, onToggle, onEdit, onDelete }: { task: AppTa
     <div className="detail-backdrop">
       <aside className="detail-panel" role="dialog" aria-modal="true" aria-labelledby="detail-title">
         <div className="detail-top"><span className="task-icon large"><Icon /></span><div className="detail-top-actions"><button className="icon-button" onClick={() => onEdit(task)} aria-label="编辑家务"><Pencil /></button><button className="icon-button" onClick={onClose} aria-label="关闭详情"><X /></button></div></div>
-        <div className="detail-title"><p>{task.type === "recurring" ? "周期家务" : isWeekOneOff(task) ? "一次性家务 · 按周完成" : "一次性家务 · 截止日期"}</p><h2 id="detail-title">{task.title}</h2><span className={"status-label " + taskStatus(task)}>{taskStatusText(task)}</span></div>
+        <div className="detail-title"><p>{categories[task.category]} · {task.type === "recurring" ? "周期家务" : isWeekOneOff(task) ? "一次性家务 · 按周完成" : "一次性家务 · 截止日期"}</p><h2 id="detail-title">{task.title}</h2><span className={"status-label " + taskStatus(task)}>{taskStatusText(task)}</span></div>
         {task.description && <p className="detail-description">{task.description}</p>}
         <div className="detail-facts"><div><Clock3 /><span>{task.type === "recurring" ? "下一次应做" : isWeekOneOff(task) ? "完成周" : "截止日期"}</span><strong>{isWeekOneOff(task) ? formatWeekRange(task.dueDate) : formatShortDate(task.dueDate)}</strong></div><div><CircleUserRound /><span>负责人</span><strong>{task.assignee}</strong></div>{task.recurrence && <div><Repeat2 /><span>重复规则</span><strong>{task.recurrence}</strong></div>}</div>
         {task.type === "recurring" && <section className="rhythm-card"><h3>这个事项的节奏</h3><div><p><span>上次完成</span><strong>{formatStoredMoment(task.lastCompleted, "还没有记录")}</strong></p><i /><p><span>下次应做</span><strong>{formatStoredMoment(task.nextDue ?? task.dueDate, "还没有安排")}</strong></p></div><small>下一次日期按实际完成日期加上原定周期计算。</small></section>}
@@ -1413,7 +1580,8 @@ function TaskDetail({ task, onClose, onToggle, onEdit, onDelete }: { task: AppTa
           {visibleHistory.length ? <div className="history-list">{visibleHistory.map((record) => <div className="history-item" key={record.id}><span><Check /></span><div><strong>{formatDateTime(record.completedAt)} 完成</strong><p>{record.note || "没有添加备注"}</p>{record.instanceId && <button className="text-button" onClick={() => onEdit({ ...task, id: record.instanceId!, status: "completed", completedAt: record.completedAt, note: record.note })}><Pencil />修改完成时间</button>}</div></div>)}</div> : <EmptyState message="完成后会在这里留下记录。" />}
           {historyPageCount > 1 && <div className="history-pagination"><button className="secondary-button" disabled={currentHistoryPage === 0} onClick={() => setHistoryPage((page) => Math.max(0, page - 1))}><ChevronLeft />上一页</button><span>{currentHistoryPage + 1} / {historyPageCount}</span><button className="secondary-button" disabled={currentHistoryPage >= historyPageCount - 1} onClick={() => setHistoryPage((page) => Math.min(historyPageCount - 1, page + 1))}>下一页<ChevronRight /></button></div>}
         </section>
-        <div className="detail-actions"><button className={task.status === "completed" ? "secondary-button wide" : "primary-button wide"} onClick={() => onToggle(task)}>{task.status === "completed" ? "撤销完成" : <><Check />标记完成</>}</button><button className="secondary-button wide" onClick={() => onEdit(task)}><Pencil />编辑家务</button><button className="danger-button wide" onClick={() => onDelete(task)}><Trash2 />删除家务</button></div>
+        {task.type === "recurring" && task.status === "pending" && <ScheduleControls task={task} onManage={onManage} />}
+        <div className="detail-actions">{activeTask(task) && <button className={task.status === "completed" ? "secondary-button wide" : "primary-button wide"} onClick={() => onToggle(task)}>{task.status === "completed" ? "撤销完成" : <><Check />标记完成</>}</button>}<button className="secondary-button wide" onClick={() => onEdit(task)}><Pencil />编辑家务</button><button className="danger-button wide" onClick={() => onDelete(task)}><Trash2 />删除家务</button></div>
       </aside>
     </div>
   );

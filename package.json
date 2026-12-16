@@ -14,7 +14,7 @@
     "build:pages": "vite build --config vite.pages.config.ts",
     "preview:pages": "vite preview --config vite.pages.config.ts",
     "preview": "vite preview --config vite.pages.config.ts",
-    "test": "vite build --config vite.pages.config.ts && node --test tests/rendered-html.test.mjs",
+    "test": "vite build --config vite.pages.config.ts && node --experimental-strip-types --test tests/rendered-html.test.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern gh-pages"
   },
   "dependencies": {

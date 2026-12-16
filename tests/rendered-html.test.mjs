@@ -60,7 +60,7 @@ test("ships a subpath-safe installable PWA and Supabase security baseline", asyn
   assert.match(app, /right\.id === currentUserId/);
   assert.doesNotMatch(app, /<option>Nicole<\/option><option>伴侣<\/option>/);
   assert.match(tasks, /table: "household_members"/);
-  assert.match(tasks, /update_household_task/);
+  assert.match(tasks, /edit_household_task/);
   assert.match(tasks, /delete_household_task/);
   assert.match(taskMutationMigration, /create or replace function public\.update_household_task/);
   assert.match(taskMutationMigration, /create or replace function public\.delete_household_task/);
@@ -72,15 +72,15 @@ test("ships a subpath-safe installable PWA and Supabase security baseline", asyn
   assert.match(completionTimeMigration, /set completed_at = p_completed_at/);
   assert.match(completionTimeMigration, /next_scheduled_date/);
   assert.match(tasks, /one_off_timing/);
-  assert.match(app, /今日截止提醒/);
+  assert.match(app, /已逾期/);
   assert.match(app, /本周内完成/);
-  assert.match(app, /之前没完成/);
+  assert.match(app, /本周其余/);
   assert.match(app, /task\.status === "pending" && taskWindowEnd\(task\) <= visibleWeekEnd/);
-  assert.match(app, /task\.dueDate <= visibleWeekEnd/);
+  assert.match(app, /已完成 · /);
   assert.match(app, /taskWindowEnd\(left\)\.localeCompare\(taskWindowEnd\(right\)\)/);
   assert.match(app, /修改完成时间/);
-  assert.match(app, /setWeekStartDate\(\(current\) => addDays\(current, -7\)\)/);
-  assert.match(app, /setWeekStartDate\(\(current\) => addDays\(current, 7\)\)/);
+  assert.match(app, /switchWeek\(weekOffset - 1\)/);
+  assert.match(app, /switchWeek\(weekOffset \+ 1\)/);
   assert.match(app, /id: "timeline", label: "时间轴"/);
   assert.doesNotMatch(app, /id: "calendar"/);
   assert.match(app, /function TimelineView/);
@@ -163,4 +163,22 @@ test("ships a subpath-safe installable PWA and Supabase security baseline", asyn
     access(new URL("../public/icon-512.png", import.meta.url)),
     access(new URL("../public/og.png", import.meta.url)),
   ]);
+});
+
+test("computes backfill and skip previews with month-end clamping", async () => {
+  const { nextOccurrence } = await import("../lib/chores.ts");
+  assert.equal(nextOccurrence("2026-12-15", {kind:"interval_days",interval:14}), "2026-12-29");
+  assert.equal(nextOccurrence("2026-12-31", {kind:"weekly",interval:2}), "2027-01-14");
+  assert.equal(nextOccurrence("2024-01-31", {kind:"monthly",interval:1}), "2024-02-29");
+  assert.equal(nextOccurrence("2026-01-31", {kind:"monthly",interval:1}), "2026-02-28");
+});
+
+test("loads later records even under a server-imposed page cap", async () => {
+  const { readPages } = await import("../lib/chores.ts");
+  const rows = Array.from({length: 1234}, (_, id) => id);
+  const actual = await readPages(async (start, end) => ({
+    data: rows.slice(start, Math.min(start + 200, end + 1)), count: rows.length, error: null,
+  }));
+  assert.deepEqual(actual, rows);
+  await assert.rejects(readPages(async () => ({error: new Error("offline")})), /offline/);
 });
